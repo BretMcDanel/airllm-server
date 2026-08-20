@@ -6,13 +6,25 @@ set -e
 ###############################################
 REPO_DIR="$(pwd)"              # Install where the repo was cloned
 VENV_DIR="$REPO_DIR/.venv"
-AIRLLM_DIR="$REPO_DIR/airllm"
 
 PACKAGES=("git" "python3" "python3-dev" "python3-pip" "python3-venv" "wget" "curl")
 TO_INSTALL=()
 KEYRING_URL=""
-CUDA_VERSION="12-6"
-PYTORCH_CUDA_INDEX="https://download.pytorch.org/whl/cu126"
+APT_GET=""
+
+###############################################
+# Detect package manager (apt-get or apt)
+###############################################
+detect_apt() {
+    if command -v apt-get &>/dev/null; then
+        APT_GET="apt-get"
+    elif command -v apt &>/dev/null; then
+        APT_GET="apt"
+    else
+        echo "Error: Neither apt-get nor apt found. This script requires a Debian-based system."
+        exit 1
+    fi
+}
 
 ###############################################
 # Detect WSL
@@ -74,36 +86,41 @@ install_base_packages() {
 
     if [ ${#TO_INSTALL[@]} -gt 0 ]; then
         echo "Installing packages: ${TO_INSTALL[*]}"
-        sudo apt-get update
-        sudo apt-get install -y "${TO_INSTALL[@]}"
+        sudo "$APT_GET" update
+        sudo "$APT_GET" install -y "${TO_INSTALL[@]}"
     fi
 }
 
 ###############################################
-# Install CUDA Toolkit 12.6
+# Install CUDA Toolkit
 ###############################################
 install_cuda() {
     # Install keyring if missing
     if ! dpkg-query -W -f='${Status}' "cuda-keyring" 2>/dev/null | grep -q "install ok installed"; then
         echo "Installing CUDA keyring..."
 
-        # Remove the old key
-        sudo apt-key del 7fa2af80
+        # Remove the old NVIDIA key if present (apt-key is deprecated/removed in newer Ubuntu)
+        if command -v apt-key &>/dev/null; then
+            sudo apt-key del 7fa2af80 2>/dev/null || true
+        else
+            # Remove legacy trusted key files directly
+            sudo rm -f /etc/apt/trusted.gpg.d/cuda*.gpg 2>/dev/null || true
+        fi
 
         wget -q "$KEYRING_URL" -O cuda-keyring.deb
         sudo dpkg -i cuda-keyring.deb
         rm cuda-keyring.deb
-        sudo apt-get update
+        sudo "$APT_GET" update
     else
         echo "CUDA keyring already installed — skipping."
     fi
 
-    # Install CUDA toolkit
-    if ! dpkg-query -W -f='${Status}' "cuda-toolkit-${CUDA_VERSION}" 2>/dev/null | grep -q "install ok installed"; then
-        echo "Installing cuda-toolkit-${CUDA_VERSION}..."
-        sudo apt-get install -y cuda-toolkit-${CUDA_VERSION}
+    # Install CUDA toolkit (latest available version)
+    if ! dpkg-query -W -f='${Status}' "cuda-toolkit" 2>/dev/null | grep -q "install ok installed"; then
+        echo "Installing cuda-toolkit..."
+        sudo "$APT_GET" install -y cuda-toolkit
     else
-        echo "cuda-toolkit-${CUDA_VERSION} already installed — skipping."
+        echo "cuda-toolkit already installed — skipping."
     fi
 
     # Add PATH only for native Linux
@@ -118,11 +135,57 @@ install_cuda() {
 }
 
 ###############################################
-# Install PyTorch (CUDA 12.6 wheel)
+# Detect installed CUDA version for PyTorch
+###############################################
+get_pytorch_cuda_index() {
+    local cuda_ver
+    if command -v nvcc &>/dev/null; then
+        cuda_ver=$(nvcc --version | grep -oP 'release \K[0-9]+\.[0-9]+')
+    elif [ -f /usr/local/cuda/version.txt ]; then
+        cuda_ver=$(grep -oP '[0-9]+\.[0-9]+' /usr/local/cuda/version.txt | head -1)
+    else
+        # Fallback: check the cuda-toolkit package version
+        cuda_ver=$(dpkg-query -W -f='${Version}' cuda-toolkit 2>/dev/null | grep -oP '^[0-9]+\.[0-9]+')
+    fi
+
+    if [ -z "$cuda_ver" ]; then
+        echo "Warning: Could not detect CUDA version, defaulting to cu126" >&2
+        echo "https://download.pytorch.org/whl/cu126"
+        return
+    fi
+
+    local major minor
+    major="${cuda_ver%%.*}"
+    minor="${cuda_ver#*.}"
+
+    # Map to the nearest available PyTorch wheel index.
+    # PyTorch publishes wheels for specific CUDA versions only:
+    #   CUDA 13.x -> cu130 (stable for CUDA 13 family)
+    #   CUDA 12.6-12.8 -> cu126
+    #   CUDA 12.0-12.5 -> cu121
+    #   CUDA 11.x -> cu118
+    local cu_tag
+    if [ "$major" -ge 13 ]; then
+        cu_tag="cu130"
+    elif [ "$major" -eq 12 ] && [ "$minor" -ge 6 ]; then
+        cu_tag="cu126"
+    elif [ "$major" -eq 12 ]; then
+        cu_tag="cu121"
+    else
+        cu_tag="cu118"
+    fi
+
+    echo "https://download.pytorch.org/whl/${cu_tag}"
+}
+
+###############################################
+# Install PyTorch (matching CUDA version)
 ###############################################
 install_pytorch() {
-    echo "Installing PyTorch (CUDA 12.6 wheel)..."
-    pip install torch --index-url "$PYTORCH_CUDA_INDEX"
+    local pytorch_index
+    pytorch_index=$(get_pytorch_cuda_index)
+    echo "Installing PyTorch from: $pytorch_index"
+    pip install torch --index-url "$pytorch_index"
 }
 
 ###############################################
@@ -130,13 +193,6 @@ install_pytorch() {
 ###############################################
 install_airllm() {
     echo "Installing AirLLM + dependencies..."
-
-    if [ ! -d "$AIRLLM_DIR" ]; then
-        git submodule add https://github.com/lyogavin/airllm.git "$AIRLLM_DIR" || true
-    else
-        git submodule update --init --recursive
-    fi
-
     pip install -r "$REPO_DIR/requirements.txt"
 }
 
@@ -144,6 +200,8 @@ install_airllm() {
 # MAIN
 ###############################################
 echo "Installing into repo directory: $REPO_DIR"
+
+detect_apt
 
 if ! get_distro_settings; then
     exit 1
